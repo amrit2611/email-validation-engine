@@ -85,28 +85,44 @@ Five-stage pipeline. Each stage is a pure-ish function with a defined input/outp
 POST /validate { email }
         │
         ▼
-  cache hit? ──► return cached
+  result cache hit? ──► return cached
         │
         ▼
-  Stage 1: syntax       ──fail──► INVALID
+  Stage 1: syntax            ──fail──► INVALID (short-circuit)
         │
         ▼
-  Stage 2: domain (MX)  ──no MX──► INVALID
-        │  ──timeout──► UNKNOWN
+  Stage 2: domain (MX)       ──no MX──► INVALID (short-circuit)
+        │  with retry-on-transient (2 retries, exp backoff)
+        │  ──timeout after retries──► UNKNOWN
         ▼
-  Stage 3: disposable   ──┐
-        │                 │
-        ▼                 │
-  Stage 4: catchAll       ├── all soft signals feed scoring
-        │                 │
-        ▼                 │
-  Stage 5: smtp        ──┘
+  Stage 3: disposable        ──┐
+        │                      │
+        ▼                      │
+  Stage 4: catchAll (sim)      ├── all soft signals feed scoring
+        │                      │
+        ▼                      │
+  Stage 5: smtp (sim)        ──┘
         │
         ▼
    score()  ──► { status, confidence }
         │
         ▼
    cache result + return
+
+
+POST /validate/bulk { emails: [...] }
+        │
+        ▼
+  Promise.allSettled — fan out to validateEmail per entry
+        │
+        ▼
+  per-email:
+    fulfilled ──► real ValidationResult
+    rejected  ──► synthetic result with status="unknown",
+                  reason=PIPELINE_ERROR (batch is not poisoned)
+        │
+        ▼
+  return { count, results: [...] }
 ```
 
 ### Why this shape
@@ -124,9 +140,20 @@ POST /validate { email }
 | `valid` | Pipeline ran end-to-end, confidence ≥ 75. Safe to send. |
 | `invalid` | Hard fail at syntax or domain MX. Do not send. |
 | `risky` | All checks completed, but at least one soft signal (disposable / catch-all / SMTP_REJECTED) reduced confidence below the valid threshold. Send with caution. |
-| `unknown` | We genuinely cannot decide — DNS timeout or SMTP returned `UNKNOWN` with no other red flags. Distinct from `risky` (which is "we know it's questionable") vs `unknown` ("we don't know"). |
+| `unknown` | We genuinely cannot decide — DNS timeout after retries, SMTP returned `UNKNOWN` with no other red flags, or pipeline error during bulk (reason `PIPELINE_ERROR`). Distinct from `risky` (which is "we know it's questionable") vs `unknown` ("we don't know"). |
 
 The honesty distinction between `risky` and `unknown` is deliberate. Conflating them lies about uncertainty.
+
+### Reason codes
+
+| Code | Meaning |
+|---|---|
+| `SYNTAX_OK` / `SYNTAX_INVALID` | Stage 1 outcomes |
+| `DOMAIN_MX_OK` / `DOMAIN_NO_MX` / `DOMAIN_DNS_TIMEOUT` | Stage 2 outcomes |
+| `NOT_DISPOSABLE` / `DISPOSABLE_DOMAIN` | Stage 3 outcomes |
+| `NOT_CATCH_ALL` / `CATCH_ALL_DETECTED` | Stage 4 outcomes (simulated) |
+| `SMTP_ACCEPTED` / `SMTP_REJECTED` / `SMTP_UNKNOWN` | Stage 5 outcomes (simulated) |
+| `PIPELINE_ERROR` | Unexpected failure during bulk — only appears in `/validate/bulk` results when a single entry's pipeline threw; the rest of the batch still completes |
 
 ---
 
@@ -151,7 +178,7 @@ Status thresholds:
 
 **Override:** if SMTP returned `UNKNOWN` AND no other red flags are present, status is `unknown` (not `risky`). The absence of signal isn't a negative signal — pretending it is would be dishonest.
 
-All weights and thresholds live in `src/config.ts` and can be tuned without touching pipeline code. This satisfies the Scale Track item *"configurable scoring weights without code changes"*.
+Weights and thresholds are overridable via environment variables (see [Configuration](#configuration)).
 
 ---
 
@@ -204,7 +231,7 @@ The PDF explicitly permits stubbing network-heavy parts and labels SMTP reachabi
 - **`tests/api.test.ts`** — supertest against the Express app: status codes, response shape, bulk size limits, input validation.
 - **`tests/retry-and-bulk.test.ts`** — DNS retry behavior (transient errors retry, permanent errors don't), bulk graceful per-email failure with `Promise.allSettled`, env-var override helper.
 
-Tests cover the core decision logic plus the resilience surface. Network behavior (real DNS, real timeout) is mocked so the suite runs in under 1 second without internet.
+Tests cover the core decision logic plus the resilience surface. Network behavior (real DNS, real timeout) is mocked so the suite runs in around a second without internet.
 
 ---
 
@@ -221,11 +248,15 @@ Items deferred from the PDF's Scale Track section:
 
 ---
 
-## Response shape
+## Example responses
+
+All responses below are real outputs captured from the running service.
+
+### `valid` — clean email, full pipeline ran
 
 ```json
 {
-  "email": "amrit@gmail.com",
+  "email": "info@anthropic.com",
   "status": "valid",
   "confidence": 100,
   "reasons": ["SYNTAX_OK", "DOMAIN_MX_OK", "NOT_DISPOSABLE", "NOT_CATCH_ALL", "SMTP_ACCEPTED"],
@@ -237,7 +268,105 @@ Items deferred from the PDF's Scale Track section:
     { "name": "smtp", "passed": true, "reason": "SMTP_ACCEPTED", "simulated": true }
   ],
   "cached": false,
-  "durationMs": 142
+  "durationMs": 15
+}
+```
+
+### `invalid` — syntax failure (short-circuits)
+
+Only stage 1 ran. No later stages because the result is already known.
+
+```json
+{
+  "email": "not-an-email",
+  "status": "invalid",
+  "confidence": 0,
+  "reasons": ["SYNTAX_INVALID"],
+  "stages": [
+    { "name": "syntax", "passed": false, "reason": "SYNTAX_INVALID" }
+  ],
+  "cached": false,
+  "durationMs": 0
+}
+```
+
+### `invalid` — domain has no MX records (short-circuits)
+
+Stages 1 and 2 ran. Stage 2 failed (real DNS lookup → no MX) so pipeline stopped.
+
+```json
+{
+  "email": "user@thisdoesnotexistxyz123.tld",
+  "status": "invalid",
+  "confidence": 0,
+  "reasons": ["SYNTAX_OK", "DOMAIN_NO_MX"],
+  "stages": [
+    { "name": "syntax", "passed": true, "reason": "SYNTAX_OK" },
+    { "name": "domain", "passed": false, "reason": "DOMAIN_NO_MX" }
+  ],
+  "cached": false,
+  "durationMs": 11
+}
+```
+
+### `risky` — disposable + catch-all + smtp unknown
+
+100 − 25 (disposable) − 20 (catch-all) − 15 (smtp unknown) = **40 confidence** → `risky`.
+
+```json
+{
+  "email": "user@mailinator.com",
+  "status": "risky",
+  "confidence": 40,
+  "reasons": ["SYNTAX_OK", "DOMAIN_MX_OK", "DISPOSABLE_DOMAIN", "CATCH_ALL_DETECTED", "SMTP_UNKNOWN"],
+  "stages": [
+    { "name": "syntax", "passed": true, "reason": "SYNTAX_OK" },
+    { "name": "domain", "passed": true, "reason": "DOMAIN_MX_OK", "details": { "mxCount": 2 } },
+    { "name": "disposable", "passed": false, "reason": "DISPOSABLE_DOMAIN" },
+    { "name": "catchAll", "passed": false, "reason": "CATCH_ALL_DETECTED", "simulated": true },
+    { "name": "smtp", "passed": false, "reason": "SMTP_UNKNOWN", "simulated": true, "details": { "note": "catch-all defeats SMTP signal" } }
+  ],
+  "cached": false,
+  "durationMs": 16
+}
+```
+
+### Bulk — mixed batch
+
+Each entry processed independently. Note the second valid entry hits the result cache (`"cached": true`).
+
+```json
+{
+  "count": 3,
+  "results": [
+    {
+      "email": "info@anthropic.com",
+      "status": "valid",
+      "confidence": 100,
+      "reasons": ["SYNTAX_OK", "DOMAIN_MX_OK", "NOT_DISPOSABLE", "NOT_CATCH_ALL", "SMTP_ACCEPTED"],
+      "stages": [/* ... */],
+      "cached": true,
+      "durationMs": 0
+    },
+    {
+      "email": "junk",
+      "status": "invalid",
+      "confidence": 0,
+      "reasons": ["SYNTAX_INVALID"],
+      "stages": [/* ... */],
+      "cached": false,
+      "durationMs": 0
+    },
+    {
+      "email": "bad@mailinator.com",
+      "status": "risky",
+      "confidence": 40,
+      "reasons": ["SYNTAX_OK", "DOMAIN_MX_OK", "DISPOSABLE_DOMAIN", "CATCH_ALL_DETECTED", "SMTP_UNKNOWN"],
+      "stages": [/* ... */],
+      "cached": false,
+      "durationMs": 0
+    }
+  ]
 }
 ```
 
@@ -263,7 +392,8 @@ email-validator/
 ├── tests/
 │   ├── stages.test.ts
 │   ├── pipeline.test.ts
-│   └── api.test.ts
+│   ├── api.test.ts
+│   └── retry-and-bulk.test.ts
 ├── README.md
 ├── package.json
 ├── tsconfig.json
