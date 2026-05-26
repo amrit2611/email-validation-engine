@@ -63,6 +63,22 @@ function finalize(
   };
 }
 
+function errorResult(email: string, started: number): ValidationResult {
+  return {
+    email,
+    status: "unknown",
+    confidence: 0,
+    reasons: ["PIPELINE_ERROR"],
+    stages: [],
+    cached: false,
+    durationMs: Date.now() - started,
+  };
+}
+
 export async function validateEmails(emails: string[]): Promise<ValidationResult[]> {
-  return Promise.all(emails.map(validateEmail));
+  const started = Date.now();
+  const settled = await Promise.allSettled(emails.map((e) => validateEmail(e)));
+  return settled.map((r, i) =>
+    r.status === "fulfilled" ? r.value : errorResult(emails[i] ?? "", started)
+  );
 }

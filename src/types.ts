@@ -12,7 +12,8 @@ export type ReasonCode =
   | "CATCH_ALL_DETECTED"
   | "SMTP_ACCEPTED"
   | "SMTP_REJECTED"
-  | "SMTP_UNKNOWN";
+  | "SMTP_UNKNOWN"
+  | "PIPELINE_ERROR";
 
 export type StageName = "syntax" | "domain" | "disposable" | "catchAll" | "smtp";
 

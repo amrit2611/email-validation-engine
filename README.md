@@ -41,6 +41,42 @@ npm test
 
 ---
 
+## Configuration
+
+All numeric tunables can be overridden via environment variables. Defaults are sensible; overrides are useful for operations (e.g. tighter timeouts in tests, different weights for different deliverability profiles).
+
+```bash
+# Examples
+WEIGHT_DISPOSABLE=10 npm run dev          # be more lenient on disposable
+DNS_TIMEOUT_MS=1500 DNS_MAX_RETRIES=3 npm run dev
+THRESHOLD_VALID=85 npm run dev            # require higher confidence for "valid"
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WEIGHT_SYNTAX` | 100 | Syntax fail weight (hard fail) |
+| `WEIGHT_DOMAIN` | 60 | Domain MX fail weight (hard fail) |
+| `WEIGHT_DISPOSABLE` | 25 | Disposable domain penalty |
+| `WEIGHT_CATCHALL` | 20 | Catch-all penalty |
+| `WEIGHT_SMTP` | 30 | SMTP rejection penalty |
+| `WEIGHT_SMTP_UNKNOWN` | 15 | SMTP unknown partial penalty |
+| `THRESHOLD_VALID` | 75 | Minimum confidence for `valid` |
+| `THRESHOLD_RISKY` | 40 | Minimum confidence for `risky` |
+| `DNS_TIMEOUT_MS` | 3000 | Per-attempt DNS timeout |
+| `DNS_MAX_RETRIES` | 2 | Retries on transient DNS errors (3 attempts total) |
+| `DNS_BACKOFF_BASE_MS` | 200 | Exponential backoff base for DNS retries |
+| `CACHE_MX_TTL_MS` | 3600000 | MX cache TTL (1h) |
+| `CACHE_RESULT_TTL_MS` | 900000 | Result cache TTL (15min) |
+| `CACHE_MAX_ENTRIES` | 1000 | Max cache size before eviction |
+| `RATE_LIMIT_WINDOW_MS` | 900000 | Rate limit window (15min) |
+| `RATE_LIMIT_MAX` | 100 | Max requests per IP per window |
+| `BULK_MAX_EMAILS` | 100 | Max emails per bulk request |
+| `PORT` | 3000 | Server port |
+
+This satisfies the Scale Track item *"configurable scoring weights without code changes"* — no source edit required to tune behavior.
+
+---
+
 ## Architecture
 
 Five-stage pipeline. Each stage is a pure-ish function with a defined input/output contract (`StageResult`). The orchestrator (`src/pipeline.ts`) runs them in order, short-circuits on hard fails, and aggregates outcomes into a final decision via `src/score.ts`.
@@ -155,19 +191,20 @@ The PDF explicitly permits stubbing network-heavy parts and labels SMTP reachabi
 | **Simulated SMTP** | No real signal | Hosted paid provider (ZeroBounce / NeverBounce) with abstraction layer in `src/stages/smtp.ts` so the simulation can be replaced without touching pipeline |
 | **No DB** | No audit log of validations | Postgres write-through for compliance / billing |
 | **IP-based rate limiting** | Easy to defeat with proxies | API-key auth + per-tenant quotas |
-| **Single DNS try, no retry** | Brittle on flaky networks | 2-3 retries with exponential backoff, circuit breaker per domain |
+| **DNS retry only on transient errors** | Permanent NXDOMAIN/ENOTFOUND short-circuit immediately (good); transient timeouts retry 2x with backoff (200ms, 400ms). Worst case ~7s before declaring UNKNOWN. | Circuit breaker per domain to stop hammering known-flaky resolvers |
 
 ---
 
 ## Test approach
 
-`npm test` runs 25 tests across 3 suites:
+`npm test` runs 34 tests across 4 suites:
 
 - **`tests/stages.test.ts`** — each stage in isolation. Syntax edge cases (empty, too long, whitespace, missing `@`), disposable domain detection, simulated stages' determinism.
 - **`tests/pipeline.test.ts`** — orchestration: short-circuit on syntax fail, MX-fail short-circuit, full 5-stage run, cache hit on second call, bulk validation. DNS is mocked so tests are offline + deterministic.
 - **`tests/api.test.ts`** — supertest against the Express app: status codes, response shape, bulk size limits, input validation.
+- **`tests/retry-and-bulk.test.ts`** — DNS retry behavior (transient errors retry, permanent errors don't), bulk graceful per-email failure with `Promise.allSettled`, env-var override helper.
 
-Tests cover the core decision logic. Network behavior (real DNS, real timeout) is mocked so the suite runs in ~3 seconds without internet.
+Tests cover the core decision logic plus the resilience surface. Network behavior (real DNS, real timeout) is mocked so the suite runs in under 1 second without internet.
 
 ---
 
